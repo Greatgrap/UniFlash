@@ -42,6 +42,17 @@ class ParityTest {
 
     private val sectors = 30535680L
 
+    @Test fun batchLengthAndParityCoverTheLastWord() {
+        val data = ByteArray(65536)
+        data[65535] = 1
+        val sum = writeParity(data, data.size)
+        assertEquals(0x010055aa, sum)
+        val command = parityCommand(42, ROOT_LBA + 128, data.size, sum)
+        assertEquals("00 00 01 00", command.copyOfRange(8, 12).hex())
+        assertEquals("00 15 58 80 00 00 80 AA 55 00 01", command.copyOfRange(17, 28).hex())
+        assertThrows(IllegalArgumentException::class.java) { parityCommand(42, ROOT_LBA, 65536 + 512, sum) }
+    }
+
     private class FakeLoader(val support: Boolean, val rejection: Int) : Bulk {
         val gpt = GptPlan(30535680)
         var writes = 0
@@ -129,13 +140,23 @@ class ParityTest {
                 }
                 var minHigh = sectors
                 var end = 0L
+                var rootNext = ROOT_LBA
+                var rootWrites = 0
                 val proof = installV5(file, disk, sectors, { lba, _, n ->
-                    check(lba >= READ_LIMIT && n in 512..16384)
+                    check(lba >= READ_LIMIT && n in 512..65536 && n % 512 == 0)
+                    if (lba in ROOT_LBA..16687103L) {
+                        assertEquals(rootNext, lba)
+                        assertEquals(if (rootWrites < 4) 16384 else 65536, n)
+                        rootNext += n / 512
+                        rootWrites++
+                    }
                     minHigh = minOf(minHigh, lba)
                     end = maxOf(end, lba + n / 512)
                 }) { _, _ -> }
                 assertEquals(READ_LIMIT, minHigh)
                 assertEquals(sectors, end)
+                assertEquals(16687104L, rootNext)
+                assertEquals(119443, rootWrites)
                 assertEquals(8001732608L + 4 * 4194304L + (340 + 34 + 33) * 512L,
                     proof.readBytes + proof.parityBytes)
             }

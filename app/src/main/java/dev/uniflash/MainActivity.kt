@@ -117,6 +117,14 @@ private fun Home(model: UsbDiagnostics, copy: () -> Unit) {
                 Panel {
                     Text("安装 V0.5.0", style = MaterialTheme.typography.titleLarge)
                     Progress(flash.phase, flash.percent)
+                    flash.stats?.let { stats ->
+                        Text("已写入并校验 %.1f / %.1f MiB".format(stats.done / 1048576.0, stats.total / 1048576.0))
+                        stats.remainingSeconds?.takeIf { it > 0 }?.let { seconds ->
+                            Text("%.2f MiB/s  ·  预计写入剩余 %d 分 %02d 秒".format(
+                                stats.bytesPerSecond / 1048576, seconds / 60, seconds % 60
+                            ), color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
                     Text("当前步骤完成后会自动继续。请勿断开 USB 或关闭应用。")
                     Text(flash.history, style = MaterialTheme.typography.bodySmall)
                 }

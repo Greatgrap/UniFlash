@@ -157,7 +157,7 @@ internal data class Verification(val readBytes: Long, val parityBytes: Long)
 internal fun installV5(
     file: RandomAccessFile, disk: SectorDevice, sectors: Long,
     parityWriter: ((Long, ByteArray, Int) -> Unit)? = null,
-    progress: (String, Int) -> Unit
+    onStats: (WriteStats) -> Unit = {}, progress: (String, Int) -> Unit
 ): Verification {
     check(file.length() == Firmware.IMAGE_SIZE && sectors == 30535680L)
     file.seek(0)
@@ -166,22 +166,30 @@ internal fun installV5(
     val idb = buildV5Idb(header)
     val gpt = GptPlan(sectors)
     rehearseGpt(sectors, gpt)
-    val chunk = ByteArray(128 * 1024)
+    val chunk = ByteArray(PARITY_BLOCK_SIZE)
     val actual = ByteArray(chunk.size)
     var trial = true
     var readBytes = 0L
     var parityBytes = 0L
+    val wipeBytes = 4L * 1024 * 1024
+    val total = parts.values.sumOf { it.length } + 4 * wipeBytes + idb.size + gpt.primary.size + gpt.backup.size
+    val meter = WriteMeter(total, System.nanoTime() / 1_000_000)
 
     fun region(label: String, start: Long, bytes: Long, fill: (Long, Int) -> Unit) {
         check(bytes > 0 && bytes % 512 == 0L && start >= 0 && start + bytes / 512 <= sectors)
         var done = 0L
         var last = -1
+        val checkedLabel = "$label · 设备端校验"
+        val readLabel = "$label · USB 回读"
         while (done < bytes) {
             val lba = start + done / 512
             val high = parityWriter != null && lba >= READ_LIMIT
             val limit = if (parityWriter != null && !high) (READ_LIMIT - lba) * 512 else Long.MAX_VALUE
-            val n = minOf(bytes - done, limit, if (trial || high) FIRST_BLOCK_SIZE.toLong() else chunk.size.toLong()).toInt()
-            val step = "$label · " + if (high) "设备端校验" else "USB 回读"
+            // Finish the first aligned 64 KiB with proven 16 KiB transfers, then batch.
+            val batch = if (trial || (high && lba % (PARITY_BLOCK_SIZE / 512) != 0L))
+                FIRST_BLOCK_SIZE else chunk.size
+            val n = minOf(bytes - done, limit, batch.toLong()).toInt()
+            val step = if (high) checkedLabel else readLabel
             val percent = (done * 100 / bytes).toInt()
             if (last != percent) {
                 progress(step, percent)
@@ -213,6 +221,7 @@ internal fun installV5(
             }
             trial = false
             done += n
+            meter.sample(System.nanoTime() / 1_000_000, readBytes + parityBytes)?.let(onStats)
             if (done == bytes || n.toLong() == limit) {
                 progress(step, 100)
                 last = -1
@@ -238,7 +247,7 @@ internal fun installV5(
         val p = v5Layout.single { it.name == name }
         val end = p.sectors?.let { p.start + it } ?: (gpt.lastUsable + 1)
         for (start in listOf(p.start, end - 8192)) {
-            region("$name 清理旧签名 @$start", start, 4194304L) { _, _ -> chunk.fill(0) }
+            region("$name 清理旧签名 @$start", start, wipeBytes) { _, _ -> chunk.fill(0) }
         }
     }
     payload("trust")

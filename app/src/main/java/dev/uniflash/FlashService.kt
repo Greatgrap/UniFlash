@@ -21,7 +21,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal data class FlashStatus(
-    val active: Boolean = false, val phase: String = "", val percent: Int = 0, val history: String = ""
+    val active: Boolean = false, val phase: String = "", val percent: Int = 0, val history: String = "",
+    val stats: WriteStats? = null
 )
 
 class FlashService : Service() {
@@ -66,7 +67,7 @@ class FlashService : Service() {
                         val old = status.value
                         if (old.phase == label && old.percent == percent) return
                         val history = if (label == old.phase) old.history else "${old.phase} ${old.percent}%\n${old.history}"
-                        status.value = FlashStatus(true, label, percent, history)
+                        status.value = old.copy(phase = label, percent = percent, history = history)
                         if ((label != old.phase || percent % 10 == 0) &&
                             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
                             android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -107,7 +108,11 @@ class FlashService : Service() {
                                         }
                                         update("首块正反校验通过", 100)
                                     }
-                                    installV5(file, disk, sectors, if (parity) disk::writeVerified else null, ::update)
+                                    installV5(file, disk, sectors, if (parity) disk::writeVerified else null,
+                                        onStats = { stats ->
+                                            ensureActive()
+                                            status.value = status.value.copy(stats = stats)
+                                        }, progress = ::update)
                                 }
                             } finally {
                                 temp.delete()
