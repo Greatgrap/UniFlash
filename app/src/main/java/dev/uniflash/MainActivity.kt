@@ -38,6 +38,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.withResumed
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -91,9 +93,19 @@ private fun Home(model: UsbDiagnostics, copy: () -> Unit) {
         onDispose { view.keepScreenOn = previous }
     }
     var tools by rememberSaveable { mutableStateOf(false) }
+    var replayGuide by rememberSaveable { mutableStateOf(false) }
+    if (!flash.active && (!model.guideSeen || replayGuide)) {
+        BackHandler(replayGuide) { replayGuide = false }
+        WelcomeScreen {
+            model.finishGuide()
+            replayGuide = false
+            tools = false
+        }
+        return
+    }
     BackHandler(tools && !flash.active) { tools = false }
     val picker = rememberLauncherForActivityResult(OpenDocument()) { it?.let { uri -> model.analyze(uri) } }
-    val candidates = model.devices.filter { it.device.matchesM10Profile() }
+    val candidates = model.devices.filter { it.candidate }
     val target = candidates.singleOrNull()
     val mode = target?.let { model.mode(it.device) }
     val scroll = rememberScrollState()
@@ -109,9 +121,12 @@ private fun Home(model: UsbDiagnostics, copy: () -> Unit) {
                 Image(painterResource(R.drawable.ic_uniflash), null, Modifier.size(40.dp))
                 Spacer(Modifier.width(12.dp))
                 Text("UniFlash", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
                 Text("v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                if (!flash.active) TextButton(onClick = { replayGuide = true }, enabled = !model.busy) {
+                    Text("使用指南")
+                }
             }
             if (flash.active) {
                 Panel {
@@ -173,18 +188,31 @@ private fun Assistant(
     val single = target?.device
     val check = single?.let(model::checkResult)
     val network = model.devices.any { it.profile == Profile.NETWORK }
+    val pending = model.pendingPermission != null
+    val owner = LocalLifecycleOwner.current
+    // Only prompt while the user is on the assistant, never behind the guide or a file picker.
+    LaunchedEffect(owner, file, single?.deviceId, target?.granted, mode, model.busy, pending) {
+        if (file != null && single != null && mode == null && !model.busy && (!pending || target.granted)) {
+            owner.lifecycle.withResumed { model.connectAssistant() }
+        }
+    }
     val (title, hint) = when {
         !model.supported -> "未检测到 USB Host" to "这台手机可以离线分析固件。连接行空板需要支持 OTG 的手机。"
         count > 1 -> "连接了多块设备" to "请只保留一块待安装的 M10。"
-        blocked && check?.parity == true && file != null -> "可测试设备端校验" to
-            "高地址无法通过 USB 回读。设备声明支持写入校验，需先确认它会拒绝错误校验值。"
-        blocked -> "暂停安装" to "高地址回读不可靠，尚未确认设备端校验能力。"
+        pending -> "等待 USB 授权" to "请在系统弹窗中选择「允许」。引导完成后手机可能会再次询问。"
+        model.firmwarePercent != null -> "正在处理固件" to "完成后将自动检查已经连接的行空板。"
+        model.busy -> "正在与行空板通信" to "请保持 USB 连接，完成后将自动显示下一步。"
         file == null -> "准备系统固件" to "选择官方 V0.5.0 原始 7Z。应用会校验文件并自动提取引导程序，无需解压。"
-        single == null && network -> "行空板可能已正常开机" to "断电后按住 Home，重新接入手机，设备出现后松开。"
-        single == null -> "等待连接 M10" to "拔出存储卡，按住板上 Home 键，用 OTG 数据线连接手机。"
-        !target.granted -> "允许 USB 访问" to "加载引导程序后设备会重新连接，届时请再授权一次。"
+        blocked && check?.parity == true -> "下一步：测试写入校验" to
+            "这块板需要在设备上校验数据。请先备份文件，再进行小范围写入测试。"
+        blocked -> "暂停安装" to "无法可靠回读数据，请复制日志排查。"
+        single == null && network -> "已检测到 USB 网卡" to "行空板可能已正常开机。请断电，按住板上的 Home 键再插线，白屏后松开。"
+        single == null && model.devices.isNotEmpty() -> "未识别到 M10 烧录设备" to "已检测到 USB 设备。请确认已按住板上的 Home 键上电，并使用支持数据传输的 OTG 线。"
+        single == null -> "等待连接 M10" to "拔出存储卡，按住板上 Home 键，用 OTG 数据线连接手机。白屏后松开，手机将请求授权。"
+        !target.granted -> "允许 USB 访问" to "点击下方按钮，在系统弹窗中选择「允许」。无需切换到工具页。"
         mode == M10Mode.MASKROM -> "已连接烧录设备" to "从选中的固件加载临时引导程序。这一步不会改写板上系统。"
         mode == M10Mode.WAITING -> "等待重新连接" to "请保持连接，几秒后为新设备授权。"
+        mode == M10Mode.UNKNOWN -> "设备接口不匹配" to "请按住行空板 Home 键重新接入。仍无法识别时，可复查设备并复制日志。"
         parity -> "首块测试通过" to "实验模式：低地址逐块回读，高地址由设备检查 32 位校验和，无法从手机逐字节核对。"
         ready -> "设备检查通过" to "安装会清除板上数据。请确保手机有 9 GB 可用空间并保持供电。"
         else -> "检查设备" to "读取芯片、存储、分区表和回读边界。检查过程不会写入设备。"
@@ -196,14 +224,39 @@ private fun Assistant(
                 fontWeight = FontWeight.Bold)
             Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             Text(hint, color = Color(0xFFCEDEE2), style = MaterialTheme.typography.bodyMedium)
+            if (model.supported && count <= 1 && (file == null || (!ready && !blocked)) && !model.busy && !pending) {
+                val action = when {
+                    file == null -> "选择 V0.5.0 固件"
+                    single == null -> "重新扫描 USB"
+                    !target.granted -> "授权并检查设备"
+                    mode == M10Mode.MASKROM -> "加载引导程序"
+                    mode == M10Mode.WAITING -> "重新识别设备"
+                    else -> "检查设备"
+                }
+                Button(
+                    onClick = {
+                        when {
+                            file == null -> choose()
+                            single == null -> model.refresh(true)
+                            mode == M10Mode.MASKROM -> model.inspect(single, file.loader)
+                            else -> model.request(single)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Navy)
+                ) { Text(action, fontWeight = FontWeight.Bold) }
+            }
         }
     }
-    if (blocked) Panel {
-        Text("USB 回读受限", color = c.error, fontWeight = FontWeight.Bold)
-        Text(check?.probe?.report?.substringAfterLast('\n') ?: "无法确认回读结果。", style = MaterialTheme.typography.bodyMedium)
-        if (check?.parity == true && file != null && single != null) {
+    if (blocked && file != null) Panel {
+        Text(if (check?.parity == true) "确认设备能检测写入错误" else "USB 回读受限",
+            color = if (check?.parity == true) c.onSurface else c.error, fontWeight = FontWeight.Bold)
+        if (check?.parity != true) Text(check?.probe?.report?.substringAfterLast('\n') ?: "无法确认回读结果。", style = MaterialTheme.typography.bodyMedium)
+        if (check?.parity == true && single != null) {
             var trial by remember(file, single) { mutableStateOf(false) }
-            Button(onClick = { trial = true }, enabled = !model.busy) { Text("测试设备端校验 · 16 KiB") }
+            Button(onClick = { trial = true }, enabled = !model.busy, modifier = Modifier.fillMaxWidth()) {
+                Text("测试设备端校验 · 16 KiB")
+            }
             if (trial) AlertDialog(
                 onDismissRequest = { trial = false },
                 title = { Text("重写目标首块？") },
@@ -216,16 +269,14 @@ private fun Assistant(
             )
         }
         Row {
-            Button(onClick = copy) { Text("复制日志") }
+            TextButton(onClick = copy) { Text("复制日志") }
             TextButton(onClick = showTools) { Text("查看详情") }
         }
     }
     Panel {
         Step("1", "系统固件", file != null)
         if (file == null) {
-            Button(onClick = choose, enabled = !model.busy, modifier = Modifier.fillMaxWidth()) {
-                Text("选择 V0.5.0 固件")
-            }
+            if (!model.supported) TextButton(onClick = choose, enabled = !model.busy) { Text("选择本地固件") }
             TextButton(onClick = {
                 runCatching { browser.openUri(Firmware.DOWNLOAD) }.onFailure {
                     Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
@@ -245,18 +296,10 @@ private fun Assistant(
             check != null -> "RK3308  ·  %.2f GiB  ·  ${mode?.label}".format(check.sectors / 2097152.0)
             else -> "设备 #${single.deviceId} · ${mode?.label ?: "待识别"}"
         }, style = MaterialTheme.typography.bodyMedium)
-        if (single != null && !ready) {
-            val load = mode == M10Mode.MASKROM
-            Button(onClick = {
-                if (load && file != null) model.inspect(single, file.loader) else model.request(single)
-            }, enabled = !model.busy && (!load || file != null), modifier = Modifier.fillMaxWidth()) {
-                Text(when {
-                    !target.granted -> "授权并检查设备"
-                    load -> "加载到 RAM"
-                    mode == M10Mode.WAITING -> "重新识别设备"
-                    blocked -> "重新检查（只读）"
-                    else -> "检查设备"
-                })
+        if (single != null && (blocked || (file == null && !ready))) {
+            OutlinedButton(onClick = { model.request(single) },
+                enabled = !model.busy && !pending, modifier = Modifier.fillMaxWidth()) {
+                Text(if (target.granted) "重新检查（只读）" else "授权并检查设备")
             }
         }
         HorizontalDivider(color = c.surfaceVariant)
@@ -269,7 +312,7 @@ private fun Assistant(
             if (confirm) AlertDialog(
                 onDismissRequest = { confirm = false },
                 title = { Text("覆盖 M10 #${single.deviceId} 的系统？") },
-                text = { Text((if (parity) "高地址仅依赖 Loader 的写入校验，尚未完成整板实测。" else "") +
+                text = { Text((if (parity) "高地址使用设备端校验，64 KiB 写入模式仍在测试中。" else "") +
                     "将重建 GPT 并替换引导区和系统，板上原有文件将丢失。需 9 GB 可用空间。校验后自动写入，请勿拔线。") },
                 confirmButton = {
                     Button(enabled = !model.busy, colors = ButtonDefaults.buttonColors(containerColor = c.error),

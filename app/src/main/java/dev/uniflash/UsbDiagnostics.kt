@@ -20,11 +20,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -44,7 +46,9 @@ data class DeviceInfo(
     val granted: Boolean,
     val profile: Profile,
     val details: String,
-)
+) {
+    val candidate get() = isM10UsbId(device.vendorId, device.productId)
+}
 
 private fun UsbDevice.describe(granted: Boolean): DeviceInfo {
     var bulkPair = false
@@ -91,6 +95,17 @@ data class SelectedFirmware(val uri: Uri, val name: String, val loader: M10Loade
 
 class UsbDiagnostics(private val app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("firmware", Context.MODE_PRIVATE)
+    private val assistantConnection = UsbConnection()
+    private var permissionTimeout: Job? = null
+    var pendingPermission by mutableStateOf<Int?>(null)
+        private set
+    var guideSeen by mutableStateOf(prefs.getBoolean("guideSeen", false))
+        private set
+
+    fun finishGuide() {
+        guideSeen = true
+        prefs.edit { putBoolean("guideSeen", true) }
+    }
     val supported = app.packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)
     private val usb = app.getSystemService(UsbManager::class.java)
     private val modes = mutableStateMapOf<Int, M10Mode>()
@@ -232,7 +247,7 @@ class UsbDiagnostics(private val app: Application) : AndroidViewModel(app) {
         val saved = uri?.takeIf {
             runCatching { app.contentResolver.takePersistableUriPermission(it, flag) }.isSuccess
         }
-        prefs.edit().putString("uri", saved?.toString()).apply()
+        prefs.edit { putString("uri", saved?.toString()) }
         if (old != null && old != saved) {
             runCatching { app.contentResolver.releasePersistableUriPermission(old, flag) }
         }
@@ -257,6 +272,8 @@ class UsbDiagnostics(private val app: Application) : AndroidViewModel(app) {
             if (intent.action == PERMISSION) {
                 // The immutable callback carries only our original ID. Trust the OS permission state.
                 val id = intent.getIntExtra("id", -1)
+                if (pendingPermission != id) return
+                clearPending()
                 val current = devices.find { it.device.deviceId == id }
                 when {
                     current == null -> record("#$id 已断开，授权失效")
@@ -264,7 +281,7 @@ class UsbDiagnostics(private val app: Application) : AndroidViewModel(app) {
                         notice = "未获 USB 授权，可再次点击授权"
                         record("#$id $notice")
                     }
-                    else -> inspect(current.device)
+                    else -> request(current.device, automatic = true)
                 }
             }
         }
@@ -291,8 +308,11 @@ class UsbDiagnostics(private val app: Application) : AndroidViewModel(app) {
         if (!supported) return
         try {
             val next = usb.deviceList.values.sortedBy { it.deviceId }.map { it.describe(usb.hasPermission(it)) }
+            val attached = next.map { it.device.deviceId }.toSet()
+            assistantConnection.sync(attached)
+            pendingPermission?.let { if (it !in attached) clearPending() }
             for (old in devices) {
-                if (next.none { it.device == old.device && it.granted && it.device.matchesM10Profile() }) {
+                if (next.none { it.device == old.device && it.granted && it.candidate }) {
                     modes.remove(old.device.deviceId)
                     checks.remove(old.device.deviceId)
                 }
@@ -304,26 +324,53 @@ class UsbDiagnostics(private val app: Application) : AndroidViewModel(app) {
                 }
             }
             devices = next
+            if (manual) notice = when {
+                next.isEmpty() -> "未发现设备，请检查 OTG 开关和数据线。"
+                else -> "已扫描到 ${next.size} 台 USB 设备"
+            }
             if (manual) record("扫描完成 · ${next.size} 台设备")
         } catch (e: Exception) {
             record("枚举失败：$e")
         }
     }
 
-    fun request(device: UsbDevice) {
+    private fun clearPending() {
+        permissionTimeout?.cancel()
+        pendingPermission = null
+    }
+
+    fun connectAssistant() {
+        if (!guideSeen || firmware == null) return
+        val item = devices.singleOrNull { it.candidate } ?: return
+        if (mode(item.device) == null) request(item.device, automatic = true)
+    }
+
+    fun request(device: UsbDevice, automatic: Boolean = false) {
         if (busy || FlashService.status.value.active) return
-        notice = ""
         val id = device.deviceId
         try {
-            if (usb.hasPermission(device)) {
-                inspect(device)
+            val granted = usb.hasPermission(device)
+            if (granted && pendingPermission == id) clearPending()
+            if (pendingPermission != null || !assistantConnection.start(id, granted, manual = !automatic)) return
+            notice = ""
+            if (granted) {
+                inspect(usb.deviceList[device.deviceName] ?: device)
                 return
             }
             val callback = Intent(PERMISSION).setPackage(app.packageName).putExtra("id", id)
             val result = PendingIntent.getBroadcast(app, id, callback, PendingIntent.FLAG_IMMUTABLE)
             record("#$id 请求 USB 权限")
+            pendingPermission = id
+            permissionTimeout = viewModelScope.launch {
+                delay(15000)
+                if (pendingPermission == id) {
+                    pendingPermission = null
+                    notice = "未收到 USB 授权结果，请在烧录助手中重试。"
+                }
+            }
             usb.requestPermission(device, result)
         } catch (e: Exception) {
+            clearPending()
             notice = "USB 授权失败：${e.message}"
             record("#$id 请求失败：$e")
         }
@@ -345,7 +392,11 @@ class UsbDiagnostics(private val app: Application) : AndroidViewModel(app) {
                 try {
                     val raw = checkNotNull(connection.rawDescriptors) { "未返回描述符" }
                     check(raw.isNotEmpty()) { "描述符为空" }
-                    val detected = if (device.matchesM10Profile()) M10Mode.detect(raw) else null
+                    val detected = when {
+                        device.matchesM10Profile() -> M10Mode.detect(raw)
+                        isM10UsbId(device.vendorId, device.productId) -> M10Mode.UNKNOWN
+                        else -> null
+                    }
                     when {
                         ram != null -> M10Mode.WAITING to connection.loadRam(device, ram)
                         detected == M10Mode.LOADER -> {

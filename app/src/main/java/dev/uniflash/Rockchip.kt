@@ -40,7 +40,7 @@ internal fun <T> UsbDeviceConnection.withFlashDisk(device: UsbDevice, operation:
 
 // Match the observed M10 interface, not every Rockchip product or USB mass storage device.
 fun UsbDevice.matchesM10Profile(): Boolean {
-    if (vendorId != 0x2207 || productId != 0x330e || interfaceCount != 1) return false
+    if (!isM10UsbId(vendorId, productId) || interfaceCount != 1) return false
     val intf = getInterface(0)
     if (intf.id != 0 || intf.alternateSetting != 0 || intf.interfaceClass != 255 ||
         intf.interfaceSubclass != 6 || intf.interfaceProtocol != 5 || intf.endpointCount != 2

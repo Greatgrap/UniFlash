@@ -16,8 +16,8 @@ android {
         applicationId = "dev.uniflash"
         minSdk = 26
         targetSdk = 37
-        versionCode = 21
-        versionName = "0.4.12"
+        versionCode = 22
+        versionName = "0.4.13"
     }
     if (signingFile.isFile && System.getenv("GITHUB_ACTIONS") != "true") {
         val keys = Properties().apply { signingFile.inputStream().use { load(it) } }
